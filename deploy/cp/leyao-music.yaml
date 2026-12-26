@@ -1,0 +1,109 @@
+version: 2.0.0
+agentPool: public/prod-v2-public
+sources:
+    - name: leyao-music-main
+      type: Github
+      url: https://github.com/Bobbydai/leyao-music.git
+      branch: main
+      credential:
+        type: serviceConnection
+        serviceConnectionId: cQAv9bCw3kzLRcTH4OQq
+      cloneDepth: 1
+      trigger:
+        triggerExecutionType: OnlyLatest
+        triggerEvents:
+            - eventType: Push
+              branchFilters:
+                - main
+              pathFilters: []
+stages:
+    - stage: build
+      displayName: 构建并推送北京 CR 镜像
+      tasks:
+        - task: build-leyao-music
+          displayName: 构建前端镜像 (Vite + Nginx)
+          timeout: 20m
+          steps:
+            - step: build-image
+              displayName: BuildKit 构建并推送至北京企业 CR
+              component: buildkit-cr@4.0.0
+              inputs:
+                compression: gzip
+                contextPath: .
+                disableSSLVerify: false
+                dockerfiles:
+                    default:
+                        path: Dockerfile
+                namespace: data-platform
+                region: cn-beijing
+                registryInstance: sotalab-ai-infra
+                repo: leyao-music
+                tag: cp-$(DATETIME)-amd64
+                useCache: true
+          resourcesPolicy: all
+          resources:
+            limits:
+                cpu: 4C
+                memory: 8Gi
+    - stage: deploy
+      displayName: 发布到北京 VKE
+      tasks:
+        - task: deploy-leyao-music
+          displayName: 滚动更新 apps/leyao-music
+          component: kubernetes-update-image@1.0.0
+          inputs:
+            app:
+                kind: Deployment
+                name: leyao-music
+            containerName: app
+            deployImage:
+                content: sotalab-ai-infra-cn-beijing.cr.volces.com/data-platform/leyao-music:cp-$(DATETIME)-amd64
+                type: Custom
+            deployResource: jVN29RdCVg3c1PLzRhyP
+            namespace: apps
+            timeout: 10m
+    - stage: verify
+      displayName: 线上 HTTPS 验收
+      tasks:
+        - task: verify-production
+          displayName: 验收 /healthz 与首页
+          timeout: 5m
+          steps:
+            - step: verify-urls
+              displayName: 巡检 HTTPS 探针与页面
+              component: build@2.0.0/python
+              inputs:
+                version: "3.12"
+                cmd: |
+                    set -euo pipefail
+                    python - <<'PYEOF'
+                    import sys, time, urllib.request
+
+                    urls = [
+                        "https://leyao-music.apps.sota-lab.cn/healthz",
+                        "https://leyao-music.apps.sota-lab.cn/readyz",
+                        "https://leyao-music.apps.sota-lab.cn/",
+                    ]
+                    for url in urls:
+                        ok = False
+                        last_err = None
+                        for _ in range(15):
+                            try:
+                                with urllib.request.urlopen(url, timeout=10) as r:
+                                    print(f"{url} -> HTTP {r.status}")
+                                    if r.status == 200:
+                                        ok = True
+                                        break
+                            except Exception as exc:
+                                last_err = str(exc)
+                            time.sleep(4)
+                        if not ok:
+                            print(f"Verify failed for {url}: {last_err}", file=sys.stderr)
+                            sys.exit(1)
+                    print("leyao-music CP deployment verified!")
+                    PYEOF
+          resourcesPolicy: all
+          resources:
+            limits:
+                cpu: 1C
+                memory: 2Gi
